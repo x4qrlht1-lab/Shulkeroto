@@ -1,0 +1,206 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dosyalari olustur
+        run: |
+          mkdir -p src/main/java/shulkercek/mixin src/main/resources
+
+          cat > settings.gradle << 'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'shulkercek'
+          EOF
+
+          cat > build.gradle << 'EOF'
+          plugins { id 'fabric-loom' version '1.6-SNAPSHOT' }
+          version = '1.0.0'
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.20.1'
+              mappings 'net.fabricmc:yarn:1.20.1+build.10:v2'
+              modImplementation 'net.fabricmc:fabric-loader:0.15.11'
+          }
+          java {
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+          }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json << 'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "shulkercek",
+            "version": "1.0.0",
+            "name": "Shulker Cek",
+            "environment": "*",
+            "mixins": ["shulkercek.mixins.json"],
+            "depends": { "fabricloader": ">=0.15.0", "minecraft": "1.20.1" }
+          }
+          EOF
+
+          cat > src/main/resources/shulkercek.mixins.json << 'EOF'
+          {
+            "required": true,
+            "package": "shulkercek.mixin",
+            "compatibilityLevel": "JAVA_17",
+            "mixins": ["ItemEntityMixin", "PlayerMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          EOF
+
+          cat > src/main/java/shulkercek/Shulker.java << 'EOF'
+          package shulkercek;
+
+          import net.minecraft.block.ShulkerBoxBlock;
+          import net.minecraft.entity.player.PlayerInventory;
+          import net.minecraft.inventory.Inventories;
+          import net.minecraft.item.BlockItem;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.nbt.NbtCompound;
+          import net.minecraft.util.collection.DefaultedList;
+
+          public class Shulker {
+              public static boolean isShulker(ItemStack s) {
+                  if (s.getCount() != 1 || !(s.getItem() instanceof BlockItem b)
+                          || !(b.getBlock() instanceof ShulkerBoxBlock)) return false;
+                  NbtCompound tag = s.getSubNbt("BlockEntityTag");
+                  return tag == null || !tag.contains("LootTable");
+              }
+
+              public static boolean has(PlayerInventory inv) {
+                  for (int i = 0; i < inv.size(); i++)
+                      if (isShulker(inv.getStack(i))) return true;
+                  return false;
+              }
+
+              // Sigdigi kadarini shulker'lara koyar, stack'ten duser
+              public static void fill(PlayerInventory inv, ItemStack stack) {
+                  if (!stack.getItem().canBeNested()) return;
+                  for (int i = 0; i < inv.size() && !stack.isEmpty(); i++) {
+                      ItemStack box = inv.getStack(i);
+                      if (!isShulker(box)) continue;
+
+                      DefaultedList<ItemStack> items = DefaultedList.ofSize(27, ItemStack.EMPTY);
+                      NbtCompound tag = box.getSubNbt("BlockEntityTag");
+                      if (tag != null) Inventories.readNbt(tag, items);
+
+                      int before = stack.getCount();
+                      for (ItemStack slot : items) {
+                          if (stack.isEmpty()) break;
+                          if (!slot.isEmpty() && ItemStack.canCombine(slot, stack)) {
+                              int n = Math.min(stack.getCount(), slot.getMaxCount() - slot.getCount());
+                              if (n > 0) {
+                                  slot.increment(n);
+                                  stack.decrement(n);
+                              }
+                          }
+                      }
+                      for (int j = 0; j < 27 && !stack.isEmpty(); j++) {
+                          if (items.get(j).isEmpty())
+                              items.set(j, stack.split(Math.min(stack.getCount(), stack.getMaxCount())));
+                      }
+                      // stack bosaldiysa getCount 0 olur
+                      if (stack.getCount() != before)
+                          Inventories.writeNbt(box.getOrCreateSubNbt("BlockEntityTag"), items, true);
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/shulkercek/mixin/ItemEntityMixin.java << 'EOF'
+          package shulkercek.mixin;
+
+          import net.minecraft.entity.ItemEntity;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.item.Item;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.nbt.NbtCompound;
+          import net.minecraft.stat.Stats;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          import shulkercek.Shulker;
+
+          @Mixin(ItemEntity.class)
+          public class ItemEntityMixin {
+              @Inject(method = "onPlayerCollision", at = @At("HEAD"), cancellable = true)
+              private void shulkercek$pickup(PlayerEntity player, CallbackInfo ci) {
+                  ItemEntity self = (ItemEntity) (Object) this;
+                  if (self.getWorld().isClient || self.isRemoved() || self.cannotPickup()) return;
+                  NbtCompound nbt = self.writeNbt(new NbtCompound());
+                  if (nbt.containsUuid("Owner") && !nbt.getUuid("Owner").equals(player.getUuid())) return;
+
+                  ItemStack stack = self.getStack().copy();
+                  Item item = stack.getItem();
+                  int before = stack.getCount();
+                  Shulker.fill(player.getInventory(), stack);
+                  int moved = before - stack.getCount();
+                  if (moved == 0) return;
+
+                  player.increaseStat(Stats.PICKED_UP.getOrCreateStat(item), moved);
+                  if (stack.isEmpty()) {
+                      player.sendPickup(self, before);
+                      self.discard();
+                      ci.cancel();
+                  } else {
+                      // kalani oyun normal sekilde envantere koyar
+                      self.setStack(stack);
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/shulkercek/mixin/PlayerMixin.java << 'EOF'
+          package shulkercek.mixin;
+
+          import net.minecraft.entity.ItemEntity;
+          import net.minecraft.nbt.NbtCompound;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          import shulkercek.Shulker;
+
+          @Mixin(ServerPlayerEntity.class)
+          public class PlayerMixin {
+              @Inject(method = "tick", at = @At("TAIL"))
+              private void shulkercek$magnet(CallbackInfo ci) {
+                  ServerPlayerEntity p = (ServerPlayerEntity) (Object) this;
+                  if (p.isSpectator() || !p.isAlive() || !Shulker.has(p.getInventory())) return;
+
+                  for (ItemEntity e : p.getWorld().getEntitiesByClass(ItemEntity.class,
+                          p.getBoundingBox().expand(6.0), ItemEntity::isAlive)) {
+                      NbtCompound nbt = e.writeNbt(new NbtCompound());
+                      // kendi attigin esyayi geri cekme
+                      if (nbt.containsUuid("Thrower") && nbt.getUuid("Thrower").equals(p.getUuid())) continue;
+                      if (nbt.getShort("PickupDelay") == 32767) continue;
+                      e.setPickupDelay(0);
+                      e.onPlayerCollision(p);
+                  }
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.8
+      - run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shulkercek-mod
+          path: build/libs/*.jar
